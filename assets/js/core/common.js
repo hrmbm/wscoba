@@ -1640,9 +1640,8 @@ export function enhanceDmyDateInputs(root = document) {
     const syncState = () => {
       const disabled = Boolean(native.disabled);
       const readOnly = Boolean(native.readOnly);
-      display.disabled = disabled;
-      display.readOnly = readOnly;
-      native.disabled = disabled;
+      if (display.disabled !== disabled) display.disabled = disabled;
+      if (display.readOnly !== readOnly) display.readOnly = readOnly;
       calBtn.classList.toggle('is-disabled', disabled || readOnly);
       wrap.classList.toggle('is-disabled', disabled || readOnly);
     };

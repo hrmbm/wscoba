@@ -19,7 +19,8 @@ import {
 import {
   compactNik,
   normKey,
-  getStaffPayrollPeriodWindow
+  getStaffPayrollPeriodWindow,
+  processStaffAttendancePeriod
 } from '../../features/attendance/attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   isEmployeeActive,
@@ -795,16 +796,57 @@ async function fetchCompiledPaDataset(ctx, year) {
     }
   }
 
+  const allEmployees = getAllKnownEmployees(ctx)
+    .filter(e => e && isEmployeeActive(e) && !/ADMIN/i.test(String(e.employee_no || '')))
+    .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || ''), 'id'));
+
+  let effectiveDecRows = decRows;
+  if (needsDecFull && !effectiveDecRows.length && ((state?.rawEvents?.length) || (state?.staffReviews?.length))) {
+    const decReport = processStaffAttendancePeriod({
+      periodKey: `${year}-12`,
+      employees: allEmployees,
+      rawEvents: state?.rawEvents || [],
+      existingReviews: state?.staffReviews || [],
+      calendarDays: state?.calendarDays || [],
+      holidaySchedules: state?.conditionalHolidays || [],
+      ...(effSettings ? { settings: effSettings } : {})
+    });
+    if (Array.isArray(decReport?.summaries)) {
+      effectiveDecRows = decReport.summaries;
+    }
+  }
+
+  let effectivePartialRows = partialRows;
+  if (partialPeriod && !effectivePartialRows.length) {
+    const canReuseDecDays = partialPeriod.month === 12
+      && effectiveDecRows.some(r => Array.isArray(r?.days) && r.days.length > 0);
+    if (!canReuseDecDays && ((state?.rawEvents?.length) || (state?.staffReviews?.length))) {
+      const partReport = processStaffAttendancePeriod({
+        periodKey: partialPeriod.periodKey,
+        employees: allEmployees,
+        rawEvents: state?.rawEvents || [],
+        existingReviews: state?.staffReviews || [],
+        calendarDays: state?.calendarDays || [],
+        holidaySchedules: state?.conditionalHolidays || [],
+        ...(effSettings ? { settings: effSettings } : {}),
+        dateRange: { startDate: partialPeriod.startDate, endDate: partialPeriod.endDate }
+      });
+      if (Array.isArray(partReport?.summaries)) {
+        effectivePartialRows = partReport.summaries;
+      }
+    }
+  }
+
   const warningsByNik = resolvePaWarningsIndex(assistanceRecords, year, cutoffDate);
 
   const recapsIndex = indexMonthlyRecapsByNik(monthlyRecaps, year);
   const decRowByNik = new Map();
-  for (const r of decRows) {
+  for (const r of effectiveDecRows) {
     const nk = compactNik(r?.employee_no || r?.norm_nik || '');
     if (nk) decRowByNik.set(nk, r);
   }
   const partialRowByNik = new Map();
-  for (const r of partialRows) {
+  for (const r of effectivePartialRows) {
     const nk = compactNik(r?.employee_no || r?.norm_nik || '');
     if (nk) partialRowByNik.set(nk, r);
   }
@@ -814,10 +856,6 @@ async function fetchCompiledPaDataset(ctx, year) {
     const nk = compactNik(rec.norm_nik || rec.employee_no || '');
     if (nk) paByNik.set(nk, rec);
   }
-
-  const allEmployees = getAllKnownEmployees(ctx)
-    .filter(e => e && isEmployeeActive(e) && !/ADMIN/i.test(String(e.employee_no || '')))
-    .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || ''), 'id'));
 
   const allEntries = new Array(allEmployees.length);
   const entryByNik = new Map();
@@ -836,8 +874,8 @@ async function fetchCompiledPaDataset(ctx, year) {
       decemberSummaryRow: decSummaryRow,
       partialSummaryRow,
       cutoffDate,
-      rawEvents: state?.rawEvents || [],
-      staffReviews: state?.staffReviews || [],
+      rawEvents: [],
+      staffReviews: [],
       calendarDays: state?.calendarDays || [],
       conditionalHolidays: state?.conditionalHolidays || [],
       opsSettings: effSettings
@@ -1239,10 +1277,17 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       void renderStaffPerformanceAppraisalView(host, ctx);
     });
 
+    let applyingCutoff = false;
     const applyCutoffChange = async nextCutoffRaw => {
+      if (applyingCutoff) return;
       const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(String(nextCutoffRaw || '').trim().slice(0, 10))
         ? String(nextCutoffRaw || '').trim().slice(0, 10)
         : '';
+      const activeCtrl = host.__paCtrl;
+      if (activeCtrl && cleanDate === String(activeCtrl.cutoffDate || '').trim()) {
+        return;
+      }
+      applyingCutoff = true;
       const activeYear = Number(host.dataset.paYear || currentYear);
       const cutoffInp = rootEl?.querySelector('#paCutoffInput');
       const clearBtn = rootEl?.querySelector('#paCutoffClearBtn');
@@ -1256,6 +1301,8 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
         showInlineBanner(host, `Gagal menyimpan cutoff PA: ${formatAppError(err)}`, 'error');
         if (cutoffInp && cutoffInp.isConnected) cutoffInp.disabled = false;
         if (clearBtn && clearBtn.isConnected) clearBtn.disabled = false;
+      } finally {
+        applyingCutoff = false;
       }
     };
 
@@ -1589,15 +1636,18 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
   if (yearTitleEl) yearTitleEl.textContent = `Performance Appraisal (${ctrl.year})`;
   const cutoffInpSync = host.querySelector('#paCutoffInput');
   if (cutoffInpSync) {
-    cutoffInpSync.value = ctrl.cutoffDate || '';
-    cutoffInpSync.min = `${ctrl.year}-01-01`;
-    cutoffInpSync.max = `${ctrl.year + 1}-01-31`;
-    cutoffInpSync.disabled = false;
+    const nextVal = ctrl.cutoffDate || '';
+    if (cutoffInpSync.value !== nextVal) cutoffInpSync.value = nextVal;
+    const nextMin = `${ctrl.year}-01-01`;
+    const nextMax = `${ctrl.year + 1}-01-31`;
+    if (cutoffInpSync.min !== nextMin) cutoffInpSync.min = nextMin;
+    if (cutoffInpSync.max !== nextMax) cutoffInpSync.max = nextMax;
+    if (cutoffInpSync.disabled) cutoffInpSync.disabled = false;
   }
   const cutoffClearSync = host.querySelector('#paCutoffClearBtn');
   if (cutoffClearSync) {
     cutoffClearSync.classList.toggle('hidden', !ctrl.cutoffDate);
-    cutoffClearSync.disabled = false;
+    if (cutoffClearSync.disabled) cutoffClearSync.disabled = false;
   }
 
   switchCard(host.dataset.paCard);
