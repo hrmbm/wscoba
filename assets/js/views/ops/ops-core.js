@@ -27,6 +27,8 @@ import {
   normalizeUuidOrNull,
   reconcileAnnualLeaveRecords,
   processStaffAttendancePeriod,
+  processStaffMealAllowanceReport,
+  isReholzKetOntime,
   computeStaffDayOvertimeHours,
   evaluateStaffArrivalStatus,
   evaluateStaffDepartureStatus,
@@ -4936,7 +4938,7 @@ export async function getDashboardModuleSummary(ctx) {
   };
 }
 
-export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
+export async function getDashboardAuditBundle(ctx, { force = false, cutoffDate = '' } = {}) {
   const [{ resolveMitraLatestUploadCutoff }, state] = await Promise.all([
     import('../../features/audit/workspace-audit-logic.js?v=20261124-hrga-workspace-22'),
     loadOpsState(ctx, force, { domain: 'all', includeRawEvents: true })
@@ -4946,7 +4948,18 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
   }
 
   const todayIso = getLocalTodayIso();
-  const cutoff = resolveMitraLatestUploadCutoff(state.uploadBatches, state.rawEvents, todayIso);
+  const cleanOverride = /^\d{4}-\d{2}-\d{2}$/.test(String(cutoffDate || '').trim().slice(0, 10))
+    ? String(cutoffDate || '').trim().slice(0, 10)
+    : '';
+  const autoCutoff = resolveMitraLatestUploadCutoff(state.uploadBatches, state.rawEvents, todayIso);
+  const cutoff = cleanOverride
+    ? {
+        cutoffDate: cleanOverride,
+        cutoffSource: 'manual',
+        batchFilename: autoCutoff?.cutoffDate === cleanOverride ? autoCutoff.batchFilename : '',
+        batchSourceType: ''
+      }
+    : autoCutoff;
   const periodKey = getStaffPayrollPeriodKeyForDate(cutoff.cutoffDate, state.settings);
   const win = getStaffPayrollPeriodWindow(periodKey, state.settings);
   const allEmployees = getAllKnownEmployees(ctx);
@@ -4954,6 +4967,7 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
 
   let computed = null;
   let mealReport = null;
+  let reholzEvents = [];
   const isLive = Boolean(!ctx?.isDemoMode && ctx?.supabase);
 
   if (isLive) {
@@ -4979,7 +4993,7 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
         }).catch(() => null)
       ]);
 
-      const reholzEvents = Array.isArray(reholzRes?.events)
+      reholzEvents = Array.isArray(reholzRes?.events)
         ? reholzRes.events
         : (Array.isArray(reholzRes) ? reholzRes : []);
 
@@ -5029,6 +5043,21 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
     });
   }
 
+  if (!mealReport) {
+    mealReport = processStaffMealAllowanceReport({
+      anchorDateIso: win.startDate,
+      endDateIso: cutoff.cutoffDate >= win.startDate ? cutoff.cutoffDate : win.startDate,
+      employees: staffEmployees,
+      rawEvents: state.rawEvents,
+      calendarDays: state.calendarDays,
+      holidaySchedules: state.conditionalHolidays,
+      leaveBalances: state.cutiBalances,
+      existingReviews: state.staffReviews,
+      mealOverrides: state.staffMealOverrides || [],
+      settings: state.settings
+    });
+  }
+
   const calHolidayDates = (Array.isArray(state.calendarDays) ? state.calendarDays : [])
     .filter(c => c?.cal_date && (c.day_type === 'HOLIDAY' || c.day_type === 'CUTI_BERSAMA'))
     .map(c => c.cal_date);
@@ -5040,15 +5069,50 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
   for (const m of dayMeta) {
     if (m?.dateStr && m.isHoliday) holidaySet.add(m.dateStr);
   }
-  const summaries = (Array.isArray(computed?.summaries) ? computed.summaries : []).map(s => ({
-    ...s,
-    days: Array.isArray(s.days)
-      ? s.days.map(d => (d?.work_date && holidaySet.has(d.work_date) ? { ...d, isHoliday: true, isOffDay: true } : d))
-      : []
-  }));
+  const conditionalHolidays = Array.isArray(state.conditionalHolidays) ? state.conditionalHolidays : [];
+  const scheduledHolidaySet = new Set(
+    conditionalHolidays
+      .filter(h => h?.employee_no && h?.work_date)
+      .map(h => `${compactNik(h.employee_no)}|${String(h.work_date).slice(0, 10)}`)
+  );
+  const reholzEvByEmpDate = new Map();
+  for (const ev of [...(Array.isArray(state.rawEvents) ? state.rawEvents : []), ...reholzEvents]) {
+    if (!ev?.employee_no || !ev?.work_date) continue;
+    const key = `${compactNik(ev.employee_no)}|${String(ev.work_date).slice(0, 10)}`;
+    if (!reholzEvByEmpDate.has(key) || isReholzKetOntime(ev)) {
+      reholzEvByEmpDate.set(key, ev);
+    }
+  }
+
+  const summaries = (Array.isArray(computed?.summaries) ? computed.summaries : []).map(s => {
+    const nk = compactNik(s?.employee_no || '');
+    return {
+      ...s,
+      days: Array.isArray(s.days)
+        ? s.days.map(d => {
+            if (!d?.work_date) return d;
+            const wd = String(d.work_date).slice(0, 10);
+            const key = `${nk}|${wd}`;
+            const isScheduledHolidayWork = scheduledHolidaySet.has(key);
+            const ev = reholzEvByEmpDate.get(key);
+            const rhOntime = Boolean(d.reholzOntime || (ev && isReholzKetOntime(ev)));
+            if (holidaySet.has(wd)) {
+              return {
+                ...d,
+                isHoliday: true,
+                isOffDay: isScheduledHolidayWork ? false : Boolean(d.isSunday || true),
+                reholzOntime: rhOntime
+              };
+            }
+            return rhOntime && !d.reholzOntime ? { ...d, reholzOntime: true } : d;
+          })
+        : []
+    };
+  });
 
   return {
     cutoff,
+    autoCutoff,
     periodKey,
     periodStart: win.startDate,
     periodEnd: win.endDate,
@@ -5056,6 +5120,7 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
     mealReport,
     rawEvents: Array.isArray(state.rawEvents) ? state.rawEvents : [],
     calendarDays: Array.isArray(state.calendarDays) ? state.calendarDays : [],
+    conditionalHolidays,
     holidayDates: [...holidaySet],
     dayMeta,
     todayIso,
@@ -5645,7 +5710,7 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
       const idbBundle = await swrCacheGet(`swr_pa_bundle::${cacheKey}`, {
         maxAgeMs: STAFF_RPC_IDB_MAX_AGE_MS,
         swrFreshMs: STAFF_RPC_TTL_MS,
-        expectedSliceRev: 2,
+        expectedSliceRev: 3,
         expectedWatermarkSig: getDomainWatermarkSig('pa'),
         expectedSettingsSig: expectedPaSetSig,
         expectedPeriodRev,
@@ -5714,11 +5779,19 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
               norm_nik: r.norm_nik || '',
               employee_name: r.employee_name || '',
               department: r.department || '',
-              counts: r.counts || {}
+              counts: r.counts || {},
+              days: Array.isArray(r.days)
+                ? r.days.map(d => ({
+                    work_date: d?.work_date || '',
+                    code: d?.code || '',
+                    final_code: d?.final_code || '',
+                    ...(d?.isBlocked ? { isBlocked: true } : {})
+                  }))
+                : []
             }))
           };
           void cacheSet(`swr_pa_bundle::${cacheKey}`, idbBundlePayload, {
-            sliceRev: 2,
+            sliceRev: 3,
             watermarkSig: getDomainWatermarkSig('pa'),
             settingsSig: getPaCalcSettingsSig(opsSettings),
             periodRev: expectedPeriodRev,
@@ -5804,13 +5877,18 @@ export async function loadPaPartialPeriodRows(ctx, partialPeriod = null, opsSett
     mode: 'report',
     force
   }).catch(() => null);
+  if (!rpcRes || rpcRes.error) return [];
   const rawRows = Array.isArray(rpcRes?.summaries)
     ? rpcRes.summaries
     : (Array.isArray(rpcRes?.rows)
       ? rpcRes.rows
       : (Array.isArray(rpcRes?.data?.rows) ? rpcRes.data.rows : []));
-  if (!rawRows.length) return [];
-  return hydrateAndOverlayPaDecemberRows(
+  if (!rawRows.length) {
+    const empty = [];
+    empty._rpcOk = true;
+    return empty;
+  }
+  const hydrated = await hydrateAndOverlayPaDecemberRows(
     ctx,
     rawRows,
     {
@@ -5822,6 +5900,8 @@ export async function loadPaPartialPeriodRows(ctx, partialPeriod = null, opsSett
     opsSettings,
     { force }
   );
+  if (Array.isArray(hydrated)) hydrated._rpcOk = true;
+  return hydrated;
 }
 
 function normalizePaCutoffDatesMap(raw = null) {

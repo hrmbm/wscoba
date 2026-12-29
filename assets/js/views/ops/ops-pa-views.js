@@ -10,6 +10,7 @@ import {
   resolvePaWarningsIndex,
   calculateDisciplineScore,
   indexMonthlyRecapsByNik,
+  hasRealAttendanceInRow,
   aggregateOneYearAttendanceForEmployee,
   buildPaRecordSummary,
   clampAspectScore,
@@ -768,10 +769,12 @@ async function ensurePartialRowsForCutoff(ctx, sources, cutoffPlan) {
   }
 
   let rows = [];
+  let rpcOk = false;
   if (!ctx.isDemoMode) {
     rows = await loadPaPartialPeriodRows(ctx, partialPeriod, sources.effSettings).catch(() => []);
+    rpcOk = Boolean(rows?._rpcOk);
   }
-  if (!rows.length && !sources.state?.rawEvents?.length && !ctx.isDemoMode) {
+  if (!rpcOk && !rows.length && !sources.state?.rawEvents?.length && !ctx.isDemoMode) {
     sources.state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true }).catch(() => sources.state);
     if (sources.effSettings?.reholz?.enabled !== false && sources.state) {
       await enrichOpsStateWithReholzLive(sources.state, ctx, {
@@ -820,6 +823,11 @@ function buildPaEntriesFromSources(sources, cutoffDate = '', cutoffPlan = null, 
     const nk = compactNik(r?.employee_no || r?.norm_nik || '');
     if (nk) partialRowByNik.set(nk, r);
   }
+  const decemberHasAnyData = (Array.isArray(sources.effectiveDecRows) ? sources.effectiveDecRows : [])
+    .some(r => hasRealAttendanceInRow(r));
+  const partialPeriodHasAnyData = (Array.isArray(partialRows) && partialRows.length > 0)
+    ? partialRows.some(r => hasRealAttendanceInRow(r))
+    : (plan.partialPeriod?.month === 12 ? decemberHasAnyData : false);
 
   const allEntries = new Array(allEmployees.length);
   const entryByNik = new Map();
@@ -837,6 +845,8 @@ function buildPaEntriesFromSources(sources, cutoffDate = '', cutoffPlan = null, 
       recapsIndex,
       decemberSummaryRow: decSummaryRow,
       partialSummaryRow,
+      partialPeriodHasAnyData,
+      decemberHasAnyData,
       cutoffDate,
       cutoffPlan: plan,
       rawEvents: [],
@@ -848,13 +858,24 @@ function buildPaEntriesFromSources(sources, cutoffDate = '', cutoffPlan = null, 
     const syncedWarnings = warningsByNik.get(nikKey) || { tgrn_tertulis: 0, sp1: 0, sp2: 0, sp3: 0 };
     const hasLiveMonths = Array.isArray(oneYearAtt?.months_covered) && oneYearAtt.months_covered.length > 0;
     const isFinal = saved?.status === 'finalized';
+    const hasCutoffOverride = Boolean(cutoffDate);
+    const recalcDiscipline = !isFinal || hasCutoffOverride;
     const summary = buildPaRecordSummary(
       saved
         ? {
             ...saved,
             appraisal_year: year,
-            ...((hasLiveMonths || Boolean(cutoffDate)) && !isFinal ? { attendance_1yr: oneYearAtt, aspect_6: null } : {}),
-            ...(!isFinal && (assistanceRecords.length || Boolean(cutoffDate)) ? { warnings: syncedWarnings, aspect_6: null } : {})
+            ...(recalcDiscipline && (hasLiveMonths || hasCutoffOverride) ? { attendance_1yr: oneYearAtt } : {}),
+            ...(recalcDiscipline && (assistanceRecords.length || hasCutoffOverride) ? { warnings: syncedWarnings } : {}),
+            ...(recalcDiscipline
+              ? {
+                  aspect_6: null,
+                  step_plus: null,
+                  scores: saved.scores && typeof saved.scores === 'object'
+                    ? { ...saved.scores, aspect_6: null }
+                    : undefined
+                }
+              : {})
           }
         : {
             appraisal_year: year,

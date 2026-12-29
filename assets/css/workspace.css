@@ -8973,17 +8973,72 @@ thead th.th-has-filter {
   color: var(--ink);
 }
 
-.dash-audit-cutoff {
+.dash-audit-cutoff,
+.dash-audit-cutoff-wrap {
   display: inline-flex;
   align-items: center;
-  padding: 3px 8px;
-  border-radius: 6px;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 7px;
   background: #e2e8f0;
   color: #1e293b;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.dash-audit-cutoff-label {
+  color: #475569;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dash-audit-cutoff-input {
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #0f172a;
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
-  font-variant-numeric: tabular-nums;
+  padding: 2px 5px;
+  height: 22px;
+  line-height: 1;
+}
+
+.dash-audit-cutoff-input:focus {
+  outline: 2px solid rgba(13, 92, 107, 0.25);
+  border-color: #0d5c6b;
+}
+
+.dash-audit-cutoff-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.10);
+  color: #334155;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.dash-audit-cutoff-reset:hover {
+  background: rgba(15, 23, 42, 0.20);
+}
+
+.dash-audit-cutoff-mode {
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dash-audit-cutoff-mode.is-manual {
+  color: #0d5c6b;
 }
 
 .dash-audit-total {

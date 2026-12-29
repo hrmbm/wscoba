@@ -582,6 +582,26 @@ export function indexMonthlyRecapsByNik(monthlyRecaps = [], year = 2026) {
   return { year: numYear, byNik, byName };
 }
 
+const PA_REAL_ATT_CODES = new Set(['H', 'S', 'I', 'A', 'T', 'PA', 'P', 'CT', 'CI', 'PC', 'DS', 'PG']);
+
+export function hasRealAttendanceInRow(row = null) {
+  if (!row || typeof row !== 'object') return false;
+  if (Array.isArray(row.days) && row.days.some(d => {
+    if (!d || d.isBlocked) return false;
+    const code = String(d.final_code || d.code || '').trim().toUpperCase();
+    return PA_REAL_ATT_CODES.has(code);
+  })) {
+    return true;
+  }
+  const c = row.counts;
+  if (c && typeof c === 'object') {
+    for (const k of PA_REAL_ATT_CODES) {
+      if (Number(c[k] || 0) > 0) return true;
+    }
+  }
+  return false;
+}
+
 function sumCountsIntoTotals(totals, counts, currentPgTotal) {
   const c = counts || {};
   totals.terlambat += Number(c.T || 0);
@@ -598,22 +618,24 @@ function sumCountsIntoTotals(totals, counts, currentPgTotal) {
   return nextPg;
 }
 
-function buildCountsFromFilteredDays(days = [], startDate = '', endDate = '') {
-  const counts = { H: 0, S: 0, I: 0, A: 0, T: 0, PA: 0, P: 0, CT: 0, CI: 0, PC: 0, L: 0, DS: 0 };
-  let hasAny = false;
+function buildCountsFromFilteredDays(days = [], startDate = '', endDate = '', { allowZeroIfOrgHasData = false } = {}) {
+  const counts = { H: 0, S: 0, I: 0, A: 0, T: 0, PA: 0, P: 0, CT: 0, CI: 0, PC: 0, L: 0, DS: 0, PG: 0 };
+  let hasReal = false;
+  let hasDay = false;
   for (const d of (Array.isArray(days) ? days : [])) {
-    if (!d || !d.work_date) continue;
+    if (!d || !d.work_date || d.isBlocked) continue;
     const wd = String(d.work_date).slice(0, 10);
     if (startDate && wd < startDate) continue;
     if (endDate && wd > endDate) continue;
     const code = String(d.final_code || d.code || '').trim().toUpperCase();
-    if (!code || code === '-' || code === '—') continue;
-    hasAny = true;
+    if (!code || code === '-' || code === '—' || code === 'PERLU_PEMERIKSAAN_HR') continue;
+    hasDay = true;
+    if (PA_REAL_ATT_CODES.has(code)) hasReal = true;
     if (Object.prototype.hasOwnProperty.call(counts, code)) {
       counts[code] += 1;
     }
   }
-  return hasAny ? counts : null;
+  return (hasReal || (allowZeroIfOrgHasData && hasDay)) ? counts : null;
 }
 
 export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
@@ -627,6 +649,8 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     recapsIndex = null,
     decemberSummaryRow = null,
     partialSummaryRow = null,
+    partialPeriodHasAnyData = null,
+    decemberHasAnyData = null,
     cutoffDate = '',
     cutoffPlan = null,
     rawEvents = [],
@@ -710,11 +734,15 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     const pp = plan.partialPeriod;
     let partialCounts = null;
     if (partialSummaryRow && partialSummaryRow.counts) {
-      const hasPartial = (Array.isArray(partialSummaryRow.days) && partialSummaryRow.days.some(d => d && d.code && d.code !== '-' && d.code !== '—'))
-        || Object.values(partialSummaryRow.counts).some(v => Number(v || 0) > 0);
-      if (hasPartial) partialCounts = partialSummaryRow.counts;
+      if (hasRealAttendanceInRow(partialSummaryRow) || partialPeriodHasAnyData === true) {
+        partialCounts = Array.isArray(partialSummaryRow.days) && partialSummaryRow.days.length
+          ? buildCountsFromFilteredDays(partialSummaryRow.days, pp.startDate, pp.endDate, { allowZeroIfOrgHasData: partialPeriodHasAnyData === true })
+          : (hasRealAttendanceInRow(partialSummaryRow) ? partialSummaryRow.counts : {});
+      }
     } else if (pp.month === 12 && decemberSummaryRow && Array.isArray(decemberSummaryRow.days) && decemberSummaryRow.days.length) {
-      partialCounts = buildCountsFromFilteredDays(decemberSummaryRow.days, pp.startDate, pp.endDate);
+      partialCounts = buildCountsFromFilteredDays(decemberSummaryRow.days, pp.startDate, pp.endDate, {
+        allowZeroIfOrgHasData: decemberHasAnyData === true
+      });
     } else if ((Array.isArray(rawEvents) && rawEvents.length) || (Array.isArray(staffReviews) && staffReviews.length)) {
       const report = processStaffAttendancePeriod({
         periodKey: pp.periodKey,
@@ -727,12 +755,29 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
         dateRange: { startDate: pp.startDate, endDate: pp.endDate }
       });
       const row = report?.summaries?.[0] || null;
-      if (row && row.counts) {
-        const hasPartial = (Array.isArray(row.days) && row.days.some(d => d && d.code && d.code !== '-' && d.code !== '—'))
-          || Object.values(row.counts).some(v => Number(v || 0) > 0);
-        if (hasPartial) partialCounts = row.counts;
+      if (row && row.counts && hasRealAttendanceInRow(row)) {
+        partialCounts = row.counts;
       }
     }
+
+    if (!partialCounts && pp.month <= 11 && partialPeriodHasAnyData !== true && monthMap.has(pp.month)) {
+      const rec = monthMap.get(pp.month);
+      const scale = val => Math.round(Number(val || 0) * pp.weight * 100) / 100;
+      partialCounts = {
+        T: scale(rec.t_days ?? rec.T),
+        A: scale(rec.a_days ?? rec.A),
+        S: scale(rec.s_days ?? rec.S),
+        DS: scale(rec.ds_days ?? rec.DS),
+        I: scale(rec.i_days ?? rec.I),
+        PC: scale(rec.pc_days ?? rec.PC),
+        PA: scale(rec.pa_days ?? rec.PA),
+        CT: scale(rec.ct_days ?? rec.CT),
+        CI: scale(rec.ci_days ?? rec.CI),
+        H: scale(rec.h_days ?? rec.H),
+        L: scale(rec.l_days ?? rec.L)
+      };
+    }
+
     if (partialCounts) {
       totals.months_covered.push(pp.month);
       totals.months_weight += pp.weight;
@@ -759,14 +804,12 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     }
 
     if (decRow && decRow.counts) {
-      const c = decRow.counts;
-      const hasDec = (Array.isArray(decRow.days) && decRow.days.some(d => d && d.code && d.code !== '-' && d.code !== '—'))
-        || Object.values(c).some(v => Number(v || 0) > 0);
+      const hasDec = hasRealAttendanceInRow(decRow) || decemberHasAnyData === true;
       if (hasDec) {
         totals.months_covered.push(12);
         totals.months_weight += 1;
+        pgTotal = sumCountsIntoTotals(totals, decRow.counts, pgTotal);
       }
-      pgTotal = sumCountsIntoTotals(totals, c, pgTotal);
     }
   }
 

@@ -389,6 +389,7 @@ const SNAPSHOT_MAX_AGE_MS = 30 * 60 * 1000;
 const SIDEBAR_STATE_KEY = 'hrga_sidebar_collapse_v1';
 const SESSION_PROFILE_KEY = 'hrga_session_profile_v1';
 const PRINTED_CONTRACTS_KEY = 'hrga_printed_contracts_v1';
+const DASH_AUDIT_CUTOFF_KEY = 'hrga_dash_audit_cutoff_v1';
 const DEMO_CONTRACT_HISTORY_KEY = DEMO_KEYS.contractHistory;
 const DEMO_RECRUITMENT_SETTINGS_KEY = DEMO_KEYS.recruitmentSettings;
 const DEMO_DISMISSED_INVITED_KEY = DEMO_KEYS.dismissedInvited;
@@ -2116,12 +2117,34 @@ function renderAuditCategoryRowHtml(cat, item) {
   `;
 }
 
+function readDashboardAuditCutoff() {
+  try {
+    const raw = String(localStorage.getItem(DASH_AUDIT_CUTOFF_KEY) || '').trim().slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeDashboardAuditCutoff(val = '') {
+  const clean = String(val || '').trim().slice(0, 10);
+  try {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+      localStorage.setItem(DASH_AUDIT_CUTOFF_KEY, clean);
+    } else {
+      localStorage.removeItem(DASH_AUDIT_CUTOFF_KEY);
+    }
+  } catch {}
+}
+
 function paintDashboardAuditCard(report, allowedSet) {
   if (activeView !== 'dashboard') return;
   const card = $('#dash-audit-card');
   if (!card) return;
 
-  const cutoffEl = $('#dash-audit-cutoff');
+  const cutoffInput = $('#dash-audit-cutoff-input');
+  const cutoffResetBtn = $('#dash-audit-cutoff-reset');
+  const cutoffModeEl = $('#dash-audit-cutoff-mode');
   const totalEl = $('#dash-audit-total');
   const copyBtn = $('#dash-audit-copy-btn');
   const tabsEl = $('#dash-audit-tabs');
@@ -2134,9 +2157,21 @@ function paintDashboardAuditCard(report, allowedSet) {
   const nonEmptyCats = visibleCats.filter(cat => cat.count > 0);
   const visibleTotal = visibleCats.reduce((sum, c) => sum + c.count, 0);
 
-  if (cutoffEl) {
-    cutoffEl.textContent = `Cutoff Mitra: ${formatAuditSlashDate(report?.cutoff?.cutoffDate)}`;
-    cutoffEl.title = report?.cutoff?.batchFilename || '';
+  const manualCutoff = readDashboardAuditCutoff();
+  const activeCutoffDate = report?.cutoff?.cutoffDate || manualCutoff || '';
+  if (cutoffInput && document.activeElement !== cutoffInput && cutoffInput.value !== activeCutoffDate) {
+    cutoffInput.value = activeCutoffDate;
+  }
+  if (cutoffResetBtn) {
+    cutoffResetBtn.hidden = !manualCutoff;
+  }
+  if (cutoffModeEl) {
+    const src = report?.cutoff?.cutoffSource;
+    cutoffModeEl.textContent = src === 'manual'
+      ? 'Manual'
+      : (src === 'batch' ? 'Auto · Upload Mitra' : (src === 'raw_events' ? 'Auto · Absensi' : 'Auto · Hari ini'));
+    cutoffModeEl.classList.toggle('is-manual', src === 'manual');
+    cutoffModeEl.title = report?.cutoff?.batchFilename || '';
   }
   if (totalEl) {
     totalEl.hidden = false;
@@ -2153,7 +2188,7 @@ function paintDashboardAuditCard(report, allowedSet) {
 
   if (!nonEmptyCats.length) {
     tabsEl.innerHTML = '';
-    bodyEl.innerHTML = '<div class="dash-audit-empty">Tidak ada anomali pada periode sampai cutoff Mitra.</div>';
+    bodyEl.innerHTML = '<div class="dash-audit-empty">Tidak ada anomali pada periode sampai cutoff.</div>';
     return;
   }
 
@@ -2214,28 +2249,33 @@ async function hydrateDashboardAuditCard(resolvedOpsCtx, allowedSet, { force = f
     if (bodyEl) bodyEl.innerHTML = '<div class="dash-audit-loading">Memeriksa data absensi &amp; kontrak…</div>';
   }
 
+  const manualCutoff = readDashboardAuditCutoff();
   const myEpoch = ++dashboardAuditEpoch;
   const run = (async () => {
     try {
-      const [opsMod, auditMod, contractsMod] = await Promise.all([
+      const [opsMod, auditMod] = await Promise.all([
         loadOpsViewsModule(),
-        import('../features/audit/workspace-audit-logic.js?v=20261124-hrga-workspace-22'),
-        loadAdminContractsModule()
+        import('../features/audit/workspace-audit-logic.js?v=20261124-hrga-workspace-22')
       ]);
       if (!opsMod?.getDashboardAuditBundle || !auditMod?.buildWorkspaceAuditReport) return;
 
-      const auditBundle = await opsMod.getDashboardAuditBundle(resolvedOpsCtx, { force });
+      const auditBundle = await opsMod.getDashboardAuditBundle(resolvedOpsCtx, {
+        force,
+        cutoffDate: manualCutoff
+      });
       if (myEpoch !== dashboardAuditEpoch || activeView !== 'dashboard') return;
 
-      let wfMap = contractWorkflowMap instanceof Map ? contractWorkflowMap : new Map();
-      let auditInterviews = Array.isArray(interviews) ? interviews : [];
-      const auditApplicants = Array.isArray(applicants) ? applicants : [];
+      if (!contractWorkspaceLoaded || force) {
+        await loadContractWorkspaceState(force).catch(() => null);
+      }
+      if (myEpoch !== dashboardAuditEpoch || activeView !== 'dashboard') return;
 
-      if (!isDemoMode && supabase && (force || !wfMap.size || !loadedSlices.has('applicants'))) {
-        const [freshWf, finalIntvRes] = await Promise.all([
-          contractsMod?.fetchContractWorkflowMap
-            ? contractsMod.fetchContractWorkflowMap({ isDemoMode, supabase }).catch(() => null)
-            : null,
+      const wfMap = contractWorkflowMap instanceof Map ? contractWorkflowMap : new Map();
+      let auditInterviews = Array.isArray(interviews) ? interviews : [];
+      let auditApplicants = Array.isArray(applicants) ? applicants : [];
+
+      if (!isDemoMode && supabase && (force || !loadedSlices.has('applicants'))) {
+        const [finalIntvRes, appLiteRes] = await Promise.all([
           (!loadedSlices.has('applicants') || !auditInterviews.length)
             ? supabase
                 .from('interviews')
@@ -2244,18 +2284,18 @@ async function hydrateDashboardAuditCard(resolvedOpsCtx, allowedSet, { force = f
                 .in('decision', ['Accepted', 'Diterima'])
                 .then(r => (r?.error ? null : r?.data))
                 .catch(() => null)
+            : null,
+          !auditApplicants.length
+            ? supabase
+                .from('applicants')
+                .select('id, full_name, nik, position, application_data')
+                .limit(2000)
+                .then(r => (r?.error ? null : r?.data))
+                .catch(() => null)
             : null
         ]);
-        if (freshWf instanceof Map) {
-          wfMap = freshWf;
-          contractWorkflowMap = freshWf;
-        }
-        if (Array.isArray(finalIntvRes)) {
-          auditInterviews = finalIntvRes;
-        }
-      } else if (isDemoMode && !wfMap.size && contractsMod?.fetchContractWorkflowMap) {
-        const demoWf = await contractsMod.fetchContractWorkflowMap({ isDemoMode: true, supabase: null }).catch(() => null);
-        if (demoWf instanceof Map) wfMap = demoWf;
+        if (Array.isArray(finalIntvRes)) auditInterviews = finalIntvRes;
+        if (Array.isArray(appLiteRes)) auditApplicants = appLiteRes;
       }
 
       if (myEpoch !== dashboardAuditEpoch || activeView !== 'dashboard') return;
@@ -2272,10 +2312,12 @@ async function hydrateDashboardAuditCard(resolvedOpsCtx, allowedSet, { force = f
         interviews: auditInterviews,
         applicants: auditApplicants,
         workflowMap: wfMap,
+        contractHistory: Array.isArray(contractHistory) ? contractHistory : [],
         pkwtTypesMap: contractPkwtTypes || {},
         settings: auditBundle.settings,
         mealReport: auditBundle.mealReport,
         calendarDays: auditBundle.calendarDays,
+        conditionalHolidays: auditBundle.conditionalHolidays,
         holidayDates: auditBundle.holidayDates,
         dayMeta: auditBundle.dayMeta,
         todayIso: auditBundle.todayIso,
@@ -2289,8 +2331,8 @@ async function hydrateDashboardAuditCard(resolvedOpsCtx, allowedSet, { force = f
       if (bodyEl && !lastDashboardAuditReport) {
         bodyEl.innerHTML = `<div class="dash-audit-empty is-error">${esc(formatAppError(err, 'Gagal memuat audit operasional.'))}</div>`;
       }
-      const cutoffEl = $('#dash-audit-cutoff');
-      if (cutoffEl && !lastDashboardAuditReport) cutoffEl.textContent = 'Cutoff Mitra: -';
+      const modeEl = $('#dash-audit-cutoff-mode');
+      if (modeEl && !lastDashboardAuditReport) modeEl.textContent = '-';
     } finally {
       if (dashboardAuditInflight === run) dashboardAuditInflight = null;
       const btn = $('#dash-audit-refresh-btn');
@@ -2538,7 +2580,12 @@ async function renderDashboard(opsCtx = null) {
         <div class="dash-audit-head">
           <div class="dash-audit-head-left">
             <h2 class="dash-audit-title">Audit Operasional</h2>
-            <span class="dash-audit-cutoff" id="dash-audit-cutoff">Memuat…</span>
+            <div class="dash-audit-cutoff-wrap" data-no-dmy-wrap="true">
+              <label class="dash-audit-cutoff-label" for="dash-audit-cutoff-input">Cutoff</label>
+              <input type="date" id="dash-audit-cutoff-input" class="dash-audit-cutoff-input" value="${esc(readDashboardAuditCutoff())}" aria-label="Cutoff Audit Operasional">
+              <button type="button" id="dash-audit-cutoff-reset" class="dash-audit-cutoff-reset" title="Reset ke upload terbaru Mitra" aria-label="Reset cutoff" ${readDashboardAuditCutoff() ? '' : 'hidden'}>&times;</button>
+              <span class="dash-audit-cutoff-mode" id="dash-audit-cutoff-mode">Memuat…</span>
+            </div>
             <span class="dash-audit-total" id="dash-audit-total" hidden></span>
           </div>
           <div class="dash-audit-actions">
@@ -2608,6 +2655,20 @@ async function renderDashboard(opsCtx = null) {
     if (lastDashboardAuditReport) {
       paintDashboardAuditCard(lastDashboardAuditReport, allowedSet);
     }
+    const applyAuditCutoff = nextDate => {
+      writeDashboardAuditCutoff(nextDate);
+      lastDashboardAuditReport = null;
+      dashboardAuditInflight = null;
+      void hydrateDashboardAuditCard(resolvedOpsCtx, allowedSet, { force: false });
+    };
+    $('#dash-audit-cutoff-input')?.addEventListener('change', event => {
+      applyAuditCutoff(event.currentTarget.value || '');
+    });
+    $('#dash-audit-cutoff-reset')?.addEventListener('click', () => {
+      const inp = $('#dash-audit-cutoff-input');
+      if (inp) inp.value = '';
+      applyAuditCutoff('');
+    });
     $('#dash-audit-copy-btn')?.addEventListener('click', async event => {
       const btn = event.currentTarget;
       const text = lastDashboardAuditReport?.copyText || '';

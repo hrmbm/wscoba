@@ -22,6 +22,7 @@ import {
   resolvePaWarningsIndex,
   clampAspectScore,
   aggregateOneYearAttendanceForEmployee,
+  hasRealAttendanceInRow,
   buildPaRecordSummary,
   filterEmployeesForPaScope,
   toProperCaseName
@@ -403,24 +404,37 @@ function loadDraftForSelected() {
     return;
   }
   const existing = paByNik.get(selectedNik) || null;
+  const decRowsArr = [...decRowByNik.values()];
+  const partRowsArr = [...partialRowByNik.values()];
+  const decemberHasAnyData = decRowsArr.some(r => hasRealAttendanceInRow(r));
+  const partialPeriodHasAnyData = partRowsArr.length > 0
+    ? partRowsArr.some(r => hasRealAttendanceInRow(r))
+    : decemberHasAnyData;
   const oneYearAtt = aggregateOneYearAttendanceForEmployee({
     employee: emp,
     year: selectedYear,
     monthlyRecaps,
     decemberSummaryRow: decRowByNik.get(selectedNik) || null,
     partialSummaryRow: partialRowByNik.get(selectedNik) || null,
+    partialPeriodHasAnyData,
+    decemberHasAnyData,
     cutoffDate: currentCutoffDate,
     opsSettings: opsSettingsFull
   });
   const syncedWarn = warningsByNik.get(selectedNik) || { tgrn_tertulis: 0, sp1: 0, sp2: 0, sp3: 0 };
   const isFinal = existing?.status === 'finalized';
+  const recalcDiscipline = !isFinal || Boolean(currentCutoffDate);
   const summary = buildPaRecordSummary(
     existing
       ? {
           ...existing,
-          aspect_6: isFinal ? existing.aspect_6 : null,
-          attendance_1yr: isFinal ? existing.attendance_1yr : oneYearAtt,
-          warnings: isFinal ? existing.warnings : syncedWarn
+          aspect_6: recalcDiscipline ? null : existing.aspect_6,
+          step_plus: recalcDiscipline ? null : existing.step_plus,
+          scores: recalcDiscipline && existing.scores && typeof existing.scores === 'object'
+            ? { ...existing.scores, aspect_6: null }
+            : existing.scores,
+          attendance_1yr: recalcDiscipline ? oneYearAtt : existing.attendance_1yr,
+          warnings: recalcDiscipline ? syncedWarn : existing.warnings
         }
       : { warnings: syncedWarn },
     emp,
