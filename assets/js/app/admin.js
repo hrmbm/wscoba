@@ -2275,6 +2275,10 @@ async function hydrateDashboardAuditCard(resolvedOpsCtx, allowedSet, { force = f
         pkwtTypesMap: contractPkwtTypes || {},
         settings: auditBundle.settings,
         mealReport: auditBundle.mealReport,
+        calendarDays: auditBundle.calendarDays,
+        holidayDates: auditBundle.holidayDates,
+        dayMeta: auditBundle.dayMeta,
+        todayIso: auditBundle.todayIso,
         referenceDate: auditBundle.cutoff?.cutoffDate
       });
       lastDashboardAuditReport = report;

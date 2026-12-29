@@ -628,6 +628,7 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     decemberSummaryRow = null,
     partialSummaryRow = null,
     cutoffDate = '',
+    cutoffPlan = null,
     rawEvents = [],
     staffReviews = [],
     calendarDays = [],
@@ -637,7 +638,9 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
   const nik = compactNik(employee?.employee_no || '');
   const nameKey = normKey(employee?.full_name || employee?.employee_name || '');
   const numYear = Number(year) || 2026;
-  const plan = resolvePaCutoffPlan(numYear, cutoffDate, opsSettings);
+  const plan = (cutoffPlan && typeof cutoffPlan === 'object' && Array.isArray(cutoffPlan.fullMonths))
+    ? cutoffPlan
+    : resolvePaCutoffPlan(numYear, cutoffDate, opsSettings);
   const fullMonthSet = new Set(plan.fullMonths);
 
   const totals = {

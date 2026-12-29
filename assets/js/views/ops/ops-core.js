@@ -187,6 +187,7 @@ export const STATIONERY_DEPTS_KEY = 'hrga_atk_departments_v1';
 export const STATIONERY_MATERIAL_META_KEY = 'hrga_atk_material_meta_v1';
 export const STAFF_MONTHLY_RECAPS_KEY = 'hrga_staff_monthly_recaps_v1';
 export const PA_RECORDS_SETTINGS_KEY = 'hrga_pa_records_v1';
+export const PA_CUTOFF_DATES_KEY = 'hrga_pa_cutoff_dates_v1';
 export { PA_EVALUATOR_MAPPINGS_KEY, DEMO_PA_EVALUATOR_MAPPINGS_KEY, normalizeOpsSettings };
 export const ATK_STOCK_CLEANUP_KEY = 'hrga_atk_stock_reset_v22';
 export const OPS_STATE_IDB_KEY = 'ops_state_snapshot';
@@ -397,8 +398,9 @@ export function getDriverCalcSettingsSig(settings = null) {
 
 export function getPaCalcSettingsSig(settings = null) {
   const norm = normalizeOpsSettings(settings || getCachedOpsSettings() || {});
+  const { cutoffDatesByYear: _omitCutoffs, ...paCalcOnly } = norm.pa || {};
   return stableHashString({
-    pa: norm.pa,
+    pa: paCalcOnly,
     reportTotals: {
       includeHInReportTotals: norm.attendance?.includeHInReportTotals,
       staffReportTotalColumns: norm.attendance?.staffReportTotalColumns,
@@ -3279,7 +3281,7 @@ export async function applyOpsRowDeltas(changesByTable, ctx = null) {
           applyOpsSettingsRows(opsStateCache, [sRow], readStoredMaterialMeta());
           opsStateMutated = true;
         }
-      } else if (sKey === PA_RECORDS_SETTINGS_KEY || sKey === PA_EVALUATOR_MAPPINGS_KEY || sKey === 'user_pa_scopes_v1') {
+      } else if (sKey === PA_RECORDS_SETTINGS_KEY || sKey === PA_EVALUATOR_MAPPINGS_KEY || sKey === PA_CUTOFF_DATES_KEY || sKey === 'user_pa_scopes_v1') {
         touchPa = true;
         if (sKey === PA_EVALUATOR_MAPPINGS_KEY) invalidatePaEvaluatorMappingsCache();
       } else if (sKey === STAFF_MONTHLY_RECAPS_KEY) {
@@ -4948,7 +4950,7 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
   const periodKey = getStaffPayrollPeriodKeyForDate(cutoff.cutoffDate, state.settings);
   const win = getStaffPayrollPeriodWindow(periodKey, state.settings);
   const allEmployees = getAllKnownEmployees(ctx);
-  const staffEmployees = getStaffEmployeesList(ctx, state.settings, 'ALL', false);
+  const staffEmployees = getStaffEmployeesList(ctx, state.settings, 'ALL', false, { reportKey: 'attendance' });
 
   let computed = null;
   let mealReport = null;
@@ -4956,14 +4958,14 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
 
   if (isLive) {
     try {
-      const [compRes, mealRes, reholzEvents] = await Promise.all([
+      const [compRes, mealRes, reholzRes] = await Promise.all([
         callStaffComputedRpc(ctx.supabase, {
           startDate: win.startDate,
           endDate: win.endDate,
           entity: 'ALL',
-          mode: 'full',
+          mode: 'report',
           force
-        }),
+        }).catch(() => null),
         callStaffMealRpc(ctx.supabase, {
           anchorDate: win.startDate,
           endDate: cutoff.cutoffDate,
@@ -4973,19 +4975,37 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
         enrichOpsStateWithReholzLive(state, ctx, {
           startDate: win.startDate,
           endDate: cutoff.cutoffDate,
-          force: false
-        }).catch(() => [])
+          force
+        }).catch(() => null)
       ]);
 
-      if (!compRes?.error && Array.isArray(compRes?.data?.summaries)) {
-        computed = compRes.data;
-        if (Array.isArray(reholzEvents) && reholzEvents.length) {
+      const reholzEvents = Array.isArray(reholzRes?.events)
+        ? reholzRes.events
+        : (Array.isArray(reholzRes) ? reholzRes : []);
+
+      const rawComputed = (compRes && Array.isArray(compRes.summaries))
+        ? compRes
+        : (compRes?.data && Array.isArray(compRes.data.summaries) ? compRes.data : null);
+      if (rawComputed) {
+        computed = {
+          ...rawComputed,
+          window: { ...win, ...(rawComputed.window || {}) },
+          summaries: rawComputed.summaries.map(s => ({
+            ...s,
+            days: Array.isArray(s.days) ? s.days.map(d => ({ ...d })) : []
+          }))
+        };
+        if (reholzEvents.length) {
           computed = overlayReholzLiveOntoComputed(computed, reholzEvents, state.settings);
         }
       }
-      if (!mealRes?.error && Array.isArray(mealRes?.data?.summaries)) {
-        mealReport = mealRes.data;
-        if (Array.isArray(reholzEvents) && reholzEvents.length) {
+
+      const rawMeal = (mealRes && (Array.isArray(mealRes.rows) || Array.isArray(mealRes.summaries)))
+        ? mealRes
+        : (mealRes?.data && (Array.isArray(mealRes.data.rows) || Array.isArray(mealRes.data.summaries)) ? mealRes.data : null);
+      if (rawMeal) {
+        mealReport = rawMeal;
+        if (reholzEvents.length) {
           mealReport = overlayReholzLiveOntoMeal(mealReport, reholzEvents, state.settings);
         }
       }
@@ -5009,14 +5029,36 @@ export async function getDashboardAuditBundle(ctx, { force = false } = {}) {
     });
   }
 
+  const calHolidayDates = (Array.isArray(state.calendarDays) ? state.calendarDays : [])
+    .filter(c => c?.cal_date && (c.day_type === 'HOLIDAY' || c.day_type === 'CUTI_BERSAMA'))
+    .map(c => c.cal_date);
+  const holidaySet = new Set([
+    ...calHolidayDates,
+    ...(Array.isArray(computed?.window?.holidayDates) ? computed.window.holidayDates : [])
+  ]);
+  const dayMeta = Array.isArray(computed?.window?.dayMeta) ? computed.window.dayMeta : [];
+  for (const m of dayMeta) {
+    if (m?.dateStr && m.isHoliday) holidaySet.add(m.dateStr);
+  }
+  const summaries = (Array.isArray(computed?.summaries) ? computed.summaries : []).map(s => ({
+    ...s,
+    days: Array.isArray(s.days)
+      ? s.days.map(d => (d?.work_date && holidaySet.has(d.work_date) ? { ...d, isHoliday: true, isOffDay: true } : d))
+      : []
+  }));
+
   return {
     cutoff,
     periodKey,
     periodStart: win.startDate,
     periodEnd: win.endDate,
-    summaries: Array.isArray(computed?.summaries) ? computed.summaries : [],
+    summaries,
     mealReport,
     rawEvents: Array.isArray(state.rawEvents) ? state.rawEvents : [],
+    calendarDays: Array.isArray(state.calendarDays) ? state.calendarDays : [],
+    holidayDates: [...holidaySet],
+    dayMeta,
+    todayIso,
     settings: state.settings,
     employees: staffEmployees,
     allEmployees
@@ -5782,6 +5824,46 @@ export async function loadPaPartialPeriodRows(ctx, partialPeriod = null, opsSett
   );
 }
 
+function normalizePaCutoffDatesMap(raw = null) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [yr, dt] of Object.entries(raw)) {
+    const cleanYr = String(yr || '').trim();
+    const cleanDt = String(dt || '').trim().slice(0, 10);
+    if (/^\d{4}$/.test(cleanYr) && /^\d{4}-\d{2}-\d{2}$/.test(cleanDt)) {
+      out[cleanYr] = cleanDt;
+    }
+  }
+  return out;
+}
+
+export async function loadPaCutoffDates(ctx, { fallbackSettings = null, force = false } = {}) {
+  const mode = ctx?.isDemoMode || !ctx?.supabase ? 'demo' : 'live';
+  if (mode === 'demo') {
+    try {
+      const stored = JSON.parse(localStorage.getItem(PA_CUTOFF_DATES_KEY) || '{}');
+      const map = normalizePaCutoffDatesMap(stored);
+      if (Object.keys(map).length) return map;
+    } catch {}
+    try {
+      const demo = JSON.parse(localStorage.getItem(DEMO_OPS_STORAGE_KEY) || '{}');
+      return normalizePaCutoffDatesMap(demo?.settings?.pa?.cutoffDatesByYear || fallbackSettings?.pa?.cutoffDatesByYear);
+    } catch {
+      return normalizePaCutoffDatesMap(fallbackSettings?.pa?.cutoffDatesByYear);
+    }
+  }
+  try {
+    const row = force
+      ? await ctx.supabase.from('portal_settings').select('value').eq('key', PA_CUTOFF_DATES_KEY).maybeSingle()
+      : await fetchPortalSettingCached(ctx.supabase, PA_CUTOFF_DATES_KEY, { ttlMs: 60000 });
+    const data = row?.data;
+    if (data && typeof data === 'object' && 'value' in data && data.value && typeof data.value === 'object') {
+      return normalizePaCutoffDatesMap(data.value);
+    }
+  } catch {}
+  return normalizePaCutoffDatesMap(fallbackSettings?.pa?.cutoffDatesByYear);
+}
+
 export async function savePaCutoffDate(ctx, year = 2026, cutoffDate = '') {
   const numYear = Number(year) || 2026;
   const yrKey = String(numYear);
@@ -5789,63 +5871,25 @@ export async function savePaCutoffDate(ctx, year = 2026, cutoffDate = '') {
     ? String(cutoffDate || '').trim().slice(0, 10)
     : '';
   const mode = ctx?.isDemoMode || !ctx?.supabase ? 'demo' : 'live';
-  let currentRaw = {};
-  if (mode === 'demo') {
-    try {
-      const demo = JSON.parse(localStorage.getItem(DEMO_OPS_STORAGE_KEY) || '{}');
-      currentRaw = demo?.settings || {};
-    } catch {
-      currentRaw = {};
-    }
-  } else {
-    try {
-      const { data } = await ctx.supabase
-        .from('portal_settings')
-        .select('value')
-        .eq('key', OPS_SETTINGS_KEY)
-        .maybeSingle();
-      currentRaw = data?.value || getCachedOpsSettings() || {};
-    } catch {
-      currentRaw = getCachedOpsSettings() || {};
-    }
-  }
-  const normalizedCurr = normalizeOpsSettings(currentRaw);
-  const nextCutoffs = { ...(normalizedCurr.pa?.cutoffDatesByYear || {}) };
+  const currentMap = await loadPaCutoffDates(ctx, { force: true });
+  const nextCutoffs = { ...currentMap };
   if (cleanDate) nextCutoffs[yrKey] = cleanDate;
   else delete nextCutoffs[yrKey];
 
-  const nextSettings = normalizeOpsSettings({
-    ...normalizedCurr,
-    pa: {
-      ...(normalizedCurr.pa || DEFAULT_PA_RUBRIC_CONFIG),
-      cutoffDatesByYear: nextCutoffs
-    }
-  });
-
   if (mode === 'demo') {
     try {
-      const demo = JSON.parse(localStorage.getItem(DEMO_OPS_STORAGE_KEY) || '{}');
-      demo.settings = nextSettings;
-      localStorage.setItem(DEMO_OPS_STORAGE_KEY, JSON.stringify(demo));
+      localStorage.setItem(PA_CUTOFF_DATES_KEY, JSON.stringify(nextCutoffs));
     } catch {}
   } else {
     const { error } = await savePortalSettingsBatch(ctx.supabase, [
-      { key: OPS_SETTINGS_KEY, value: nextSettings }
+      { key: PA_CUTOFF_DATES_KEY, value: nextCutoffs }
     ]);
     if (error) throw error;
   }
 
-  if (opsStateCache && typeof opsStateCache === 'object') {
-    opsStateCache.settings = nextSettings;
-  }
-  opsSettingsSigMemoKey = null;
-  opsSettingsSigMemoVal = '';
-  opsCalcSettingsSigMemoKey = null;
-  opsCalcSettingsSigMemoVal = '';
-  invalidatePaWorkspaceCaches({ evictIdb: true });
-  broadcastCacheInvalidation(['pa', 'settings'], 'pa-cutoff-save');
-  bumpOpsDataRevision();
-  return nextSettings;
+  // Strictly PA-only: do NOT touch global ops_settings, staff/driver/stationery caches, or opsDataRevision
+  broadcastCacheInvalidation(['pa'], 'pa-cutoff-save');
+  return nextCutoffs;
 }
 
 export async function savePerformanceAppraisal(ctx, rawRecord = {}, { paSettings = null } = {}) {

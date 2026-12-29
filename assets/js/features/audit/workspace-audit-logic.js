@@ -4,6 +4,9 @@ import {
   resolveStaffWorkSchedule,
   resolveEmployeeMealException,
   isReholzEmployeeRecord,
+  isEmployeeExcludedFromAttendance,
+  isEmployeeExcludedFromReport,
+  normalizeStaffAttendanceCode,
   compactNik
 } from '../attendance/attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
@@ -11,6 +14,7 @@ import {
 } from '../contracts/contract-logic.js?v=20261124-hrga-workspace-22';
 import {
   isEmployeeActive,
+  getEmployeeEffectiveWindow,
   getLocalTodayIso,
   parseExternalDateToIso
 } from '../../app/workspace-logic.js?v=20261124-hrga-workspace-22';
@@ -128,8 +132,11 @@ export function resolveMitraLatestUploadCutoff(uploadBatches = [], rawEvents = [
 
 function buildMealLookupMap(mealReport = null) {
   const map = new Map();
-  if (!mealReport || !Array.isArray(mealReport.summaries)) return map;
-  for (const row of mealReport.summaries) {
+  if (!mealReport || typeof mealReport !== 'object') return map;
+  const rows = Array.isArray(mealReport.rows)
+    ? mealReport.rows
+    : (Array.isArray(mealReport.summaries) ? mealReport.summaries : []);
+  for (const row of rows) {
     if (!row || !Array.isArray(row.days)) continue;
     const nk = compactNik(row.employee_no || '');
     if (!nk) continue;
@@ -213,21 +220,81 @@ export function buildAttendanceAuditFindings({
   summaries = [],
   rawEvents = [],
   employees = [],
+  allEmployees = [],
   cutoffDate = '',
   periodStart = '',
   settings = null,
-  mealReport = null
+  mealReport = null,
+  calendarDays = [],
+  holidayDates = [],
+  dayMeta = [],
+  todayIso = ''
 } = {}) {
   const effCutoff = toIsoDateOnly(cutoffDate) || getLocalTodayIso();
   const effStart = toIsoDateOnly(periodStart) || '';
+  const effToday = toIsoDateOnly(todayIso) || getLocalTodayIso();
   const mergedSummaries = mergeMealIntoAttendanceSummaries(summaries, mealReport);
+  const dirList = Array.isArray(allEmployees) && allEmployees.length ? allEmployees : (Array.isArray(employees) ? employees : []);
   const empByNik = new Map();
-  for (const e of (Array.isArray(employees) ? employees : [])) {
+  const empWinByNik = new Map();
+  for (const e of dirList) {
     const nk = compactNik(e?.employee_no || '');
-    if (nk && !empByNik.has(nk)) empByNik.set(nk, e);
+    if (!nk) continue;
+    if (!empByNik.has(nk)) empByNik.set(nk, e);
+    if (!empWinByNik.has(nk)) empWinByNik.set(nk, getEmployeeEffectiveWindow(e));
   }
+  const hasScopedEmployees = Array.isArray(employees) && employees.length > 0;
+  const scopedNiks = hasScopedEmployees
+    ? new Set(employees.map(e => compactNik(e?.employee_no || '')).filter(Boolean))
+    : null;
   const attCfg = settings?.attendance || {};
   const mealEnabled = attCfg.mealAllowanceEnabled !== false;
+
+  // Mirror ops-staff-views.js resolveAbsHolidayAndOffCols for exact holiday/off-day parity
+  const holSet = new Set();
+  for (const c of (Array.isArray(calendarDays) ? calendarDays : [])) {
+    if (c?.cal_date && (c.day_type === 'HOLIDAY' || c.day_type === 'CUTI_BERSAMA')) {
+      holSet.add(toIsoDateOnly(c.cal_date));
+    }
+  }
+  for (const hd of (Array.isArray(holidayDates) ? holidayDates : [])) {
+    const iso = toIsoDateOnly(hd);
+    if (iso) holSet.add(iso);
+  }
+  const offColDates = new Set();
+  const dayStats = new Map();
+  for (const s of mergedSummaries) {
+    if (!s || !Array.isArray(s.days)) continue;
+    for (const d of s.days) {
+      const wd = toIsoDateOnly(d?.work_date || '');
+      if (!wd) continue;
+      let st = dayStats.get(wd);
+      if (!st) {
+        st = { total: 0, off: 0 };
+        dayStats.set(wd, st);
+      }
+      st.total++;
+      const c = String(d.code || '').trim().toUpperCase();
+      if (d.isHoliday || d.isSunday || d.isOffDay || c === 'OFF') {
+        st.off++;
+      }
+    }
+  }
+  for (const m of (Array.isArray(dayMeta) ? dayMeta : [])) {
+    const iso = toIsoDateOnly(m?.dateStr || '');
+    if (!iso) continue;
+    if (m.isHoliday) holSet.add(iso);
+    if (m.isSunday || m.isOffDay || holSet.has(iso)) offColDates.add(iso);
+  }
+  for (const [wd, st] of dayStats.entries()) {
+    if (holSet.has(wd)) {
+      offColDates.add(wd);
+      continue;
+    }
+    if (st.total > 0 && st.off >= Math.max(1, Math.ceil(st.total * 0.8))) {
+      offColDates.add(wd);
+    }
+  }
 
   const emptyEntries = [];
   const anomalyEntries = [];
@@ -245,7 +312,24 @@ export function buildAttendanceAuditFindings({
       position: s.position,
       home_base: s.home_base
     };
-    const isDriver = Boolean(s.is_driver) || /SOPIR|DRIVER/i.test(String(s.position || '')) || /SOPIR|DRIVER/i.test(String(s.department || ''));
+    const isDriver = Boolean(s.is_driver) || /SOPIR|DRIVER/i.test(String(emp.position || s.position || '')) || /SOPIR|DRIVER/i.test(String(emp.department || s.department || ''));
+    if (isDriver) continue;
+    const empWin = empWinByNik.get(nk) || null;
+    if (empWin) {
+      if (empWin.startDate && empWin.startDate > effCutoff) continue;
+      if (effStart && empWin.endDate && empWin.endDate < effStart) continue;
+      if (empWin.manuallyInactivated && !empWin.endDate) continue;
+    } else if (scopedNiks && !scopedNiks.has(nk)) {
+      continue;
+    }
+    if (settings) {
+      const exclTarget = {
+        employee_no: emp.employee_no || s.employee_no,
+        full_name: emp.full_name || s.employee_name
+      };
+      if (isEmployeeExcludedFromAttendance(exclTarget, settings)) continue;
+      if (isEmployeeExcludedFromReport(exclTarget, settings, 'attendance')) continue;
+    }
     const isReholzEmp = isReholzEmployeeRecord(emp);
     const mealEx = settings ? resolveEmployeeMealException(emp, attCfg) : null;
     const mealExcluded = mealEx?.mode === 'none';
@@ -255,9 +339,24 @@ export function buildAttendanceAuditFindings({
       const workDate = toIsoDateOnly(d.work_date || '');
       if (!workDate || workDate > effCutoff) continue;
       if (effStart && workDate < effStart) continue;
-      if (d.isBlocked) continue;
+      const isOutOfWindow = Boolean(
+        d.isBlocked ||
+        d.note === 'Belum bergabung' ||
+        d.note === 'Belum aktif' ||
+        d.note === 'Di luar masa kerja' ||
+        d.source_type === 'pre_join' ||
+        d.source_type === 'post_exit' ||
+        (empWin?.startDate && workDate < empWin.startDate) ||
+        (empWin?.endDate && workDate > empWin.endDate)
+      );
+      if (isOutOfWindow) continue;
 
-      const code = String(d.code || '').trim().toUpperCase();
+      const rawCode = String(d.code || '').trim().toUpperCase();
+      const isConfirmed = Boolean(d.is_confirmed);
+      const isReholzRow = Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live' || isReholzEmp);
+      const code = (rawCode && rawCode !== '-' && rawCode !== '—' && rawCode !== 'PERLU_PEMERIKSAAN_HR' && rawCode !== 'MENUNGGU_PERSETUJUAN')
+        ? (normalizeStaffAttendanceCode(rawCode, { isReholz: isReholzRow && !isConfirmed, settings: settings || undefined }) || rawCode)
+        : rawCode;
       const checkIn = formatShortTime(d.check_in || '');
       const checkOut = formatShortTime(d.check_out || '');
       const hasIn = Boolean(checkIn);
@@ -266,10 +365,16 @@ export function buildAttendanceAuditFindings({
       const hasBothPunches = hasIn && hasOut;
       const mealAmt = Math.round(Number(d.mealAmount ?? 0));
       const getsMeal = Boolean(d.getsMealAllowance || mealAmt > 0);
-      const isOffDay = Boolean(d.isOffDay || OFF_CODES.has(code));
+      const isOffDay = Boolean(
+        d.isSunday ||
+        d.isHoliday ||
+        d.isOffDay ||
+        holSet.has(workDate) ||
+        offColDates.has(workDate) ||
+        OFF_CODES.has(code)
+      );
       const isLewatHari = Boolean(d.isLewatHari || d.isOvernight);
-      const isConfirmed = Boolean(d.is_confirmed);
-      const reholzOntime = Boolean(d.reholzOntime || isReholzEmp || /radin|reholz/i.test(String(d.source_type || '')));
+      const reholzOntime = Boolean(d.reholzOntime || isReholzRow);
       const dow = new Date(`${workDate}T00:00:00Z`).getUTCDay();
 
       // 1. Menunggu Persetujuan (e.g. ReHolz pending HR approval)
@@ -284,8 +389,8 @@ export function buildAttendanceAuditFindings({
         continue;
       }
 
-      // 2. Status Kosong / Perlu Pemeriksaan HR
-      if (!isOffDay && (EMPTY_STATUS_CODES.has(code) || d.needs_review)) {
+      // 2. Status Kosong / Perlu Pemeriksaan HR (matches Daily Attendance Conclusion missing marker)
+      if (!isOffDay && EMPTY_STATUS_CODES.has(code) && workDate < effToday) {
         let reason = 'Status kosong';
         if (hasIn && !hasOut) reason = `Tanpa clock out (${checkIn})`;
         else if (!hasIn && hasOut) reason = `Tanpa clock in (${checkOut})`;
@@ -655,6 +760,10 @@ export function buildWorkspaceAuditReport({
   pkwtTypesMap = {},
   settings = null,
   mealReport = null,
+  calendarDays = [],
+  holidayDates = [],
+  dayMeta = [],
+  todayIso = '',
   referenceDate = ''
 } = {}) {
   const effCutoff = cutoff?.cutoffDate || toIsoDateOnly(referenceDate) || getLocalTodayIso();
@@ -663,11 +772,16 @@ export function buildWorkspaceAuditReport({
   const att = buildAttendanceAuditFindings({
     summaries,
     rawEvents,
-    employees: dirEmployees,
+    employees,
+    allEmployees: dirEmployees,
     cutoffDate: effCutoff,
     periodStart,
     settings,
-    mealReport
+    mealReport,
+    calendarDays,
+    holidayDates,
+    dayMeta,
+    todayIso
   });
 
   const unpostedContracts = buildContractAuditFindings({

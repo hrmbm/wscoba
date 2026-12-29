@@ -39,6 +39,7 @@ import {
   loadPerformanceAppraisals,
   savePerformanceAppraisal,
   loadPaPartialPeriodRows,
+  loadPaCutoffDates,
   loadPaEvaluatorMappings,
   invalidatePaWorkspaceCaches,
   invalidatePaEvaluatorMappingsCache,
@@ -295,7 +296,9 @@ async function loadScopedEmployeesAndPa(force = false) {
   }
   paSettings = opsSettingsFull?.pa || null;
   configuredAspects = resolveConfiguredPaAspects(paSettings);
-  currentCutoffDate = resolvePaCutoffDate(paSettings, selectedYear);
+  const cutoffDatesMap = await loadPaCutoffDates({ isDemoMode, supabase }, { fallbackSettings: opsSettingsFull }).catch(() => ({}));
+  const rawCut = String(cutoffDatesMap?.[String(Number(selectedYear) || 2026)] || resolvePaCutoffDate(paSettings, selectedYear) || '').trim().slice(0, 10);
+  currentCutoffDate = /^\d{4}-\d{2}-\d{2}$/.test(rawCut) ? rawCut : '';
   const cutoffPlan = resolvePaCutoffPlan(selectedYear, currentCutoffDate, opsSettingsFull);
   warningsByNik = resolvePaWarningsIndex(assistanceRecords, selectedYear, currentCutoffDate);
 

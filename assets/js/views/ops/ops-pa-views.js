@@ -36,6 +36,7 @@ import {
   loadOpsState,
   loadPaWorkspaceBundle,
   loadPaPartialPeriodRows,
+  loadPaCutoffDates,
   savePaCutoffDate,
   savePerformanceAppraisal,
   ensureLiveEmployeesLoaded,
@@ -751,110 +752,73 @@ function filterPaEntries(allEntries = [], { entityFilter = 'ALL', deptFilter = '
   });
 }
 
-async function fetchCompiledPaDataset(ctx, year) {
-  let [, state, bundle] = await Promise.all([
-    ensureLiveEmployeesLoaded(ctx).catch(() => []),
-    loadOpsState(ctx, false, { domain: ctx.isDemoMode ? 'attendance' : 'settings' }),
-    loadPaWorkspaceBundle(ctx, { year })
-  ]);
-
-  const evaluatorMappings = bundle?.evaluatorMappings || { byDepartment: {}, byEmployeeNik: {} };
-  const monthlyRecaps = Array.isArray(bundle?.monthlyRecaps) ? bundle.monthlyRecaps : [];
-  const paRecords = Array.isArray(bundle?.paRecords) ? bundle.paRecords : [];
-  const decRows = Array.isArray(bundle?.decemberRows) ? bundle.decemberRows : [];
-  const assistanceRecords = Array.isArray(bundle?.assistanceRecords) ? bundle.assistanceRecords : [];
-  const effSettings = bundle?.opsSettings || state?.settings || null;
-  const paSettings = effSettings?.pa || null;
-  const cutoffDate = resolvePaCutoffDate(paSettings, year);
-  const cutoffPlan = resolvePaCutoffPlan(year, cutoffDate, effSettings);
-  const needsDecFull = !cutoffDate || cutoffPlan.fullMonths.includes(12);
-  const partialPeriod = cutoffPlan.partialPeriod;
-
-  if (needsDecFull && !decRows.length && !state?.rawEvents?.length && !ctx.isDemoMode) {
-    state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true }).catch(() => state);
-    if (effSettings?.reholz?.enabled !== false && state) {
-      const decWin = getStaffPayrollPeriodWindow(`${year}-12`, effSettings);
-      await enrichOpsStateWithReholzLive(state, ctx, { startDate: decWin.startDate, endDate: decWin.endDate }).catch(() => null);
-    }
+async function ensurePartialRowsForCutoff(ctx, sources, cutoffPlan) {
+  const partialPeriod = cutoffPlan?.partialPeriod;
+  if (!partialPeriod) return [];
+  const cacheKey = `${partialPeriod.periodKey}|${partialPeriod.startDate}|${partialPeriod.endDate}`;
+  if (sources.partialRowsByKey.has(cacheKey)) {
+    return sources.partialRowsByKey.get(cacheKey);
   }
 
-  let partialRows = [];
-  if (partialPeriod) {
-    const canReuseDecDays = partialPeriod.month === 12
-      && decRows.some(r => Array.isArray(r?.days) && r.days.length > 0);
-    if (!canReuseDecDays && !ctx.isDemoMode) {
-      partialRows = await loadPaPartialPeriodRows(ctx, partialPeriod, effSettings).catch(() => []);
-    }
-    if (!partialRows.length && !state?.rawEvents?.length && !canReuseDecDays) {
-      state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true }).catch(() => state);
-      if (effSettings?.reholz?.enabled !== false && state && !ctx.isDemoMode) {
-        await enrichOpsStateWithReholzLive(state, ctx, {
-          startDate: partialPeriod.startDate,
-          endDate: partialPeriod.endDate
-        }).catch(() => null);
-      }
-    }
+  const canReuseDecDays = partialPeriod.month === 12
+    && sources.effectiveDecRows.some(r => Array.isArray(r?.days) && r.days.length > 0);
+  if (canReuseDecDays) {
+    sources.partialRowsByKey.set(cacheKey, []);
+    return [];
   }
 
-  const allEmployees = getAllKnownEmployees(ctx)
-    .filter(e => e && isEmployeeActive(e) && !/ADMIN/i.test(String(e.employee_no || '')))
-    .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || ''), 'id'));
-
-  let effectiveDecRows = decRows;
-  if (needsDecFull && !effectiveDecRows.length && ((state?.rawEvents?.length) || (state?.staffReviews?.length))) {
-    const decReport = processStaffAttendancePeriod({
-      periodKey: `${year}-12`,
-      employees: allEmployees,
-      rawEvents: state?.rawEvents || [],
-      existingReviews: state?.staffReviews || [],
-      calendarDays: state?.calendarDays || [],
-      holidaySchedules: state?.conditionalHolidays || [],
-      ...(effSettings ? { settings: effSettings } : {})
+  let rows = [];
+  if (!ctx.isDemoMode) {
+    rows = await loadPaPartialPeriodRows(ctx, partialPeriod, sources.effSettings).catch(() => []);
+  }
+  if (!rows.length && !sources.state?.rawEvents?.length && !ctx.isDemoMode) {
+    sources.state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true }).catch(() => sources.state);
+    if (sources.effSettings?.reholz?.enabled !== false && sources.state) {
+      await enrichOpsStateWithReholzLive(sources.state, ctx, {
+        startDate: partialPeriod.startDate,
+        endDate: partialPeriod.endDate
+      }).catch(() => null);
+    }
+  }
+  if (!rows.length && ((sources.state?.rawEvents?.length) || (sources.state?.staffReviews?.length))) {
+    const partReport = processStaffAttendancePeriod({
+      periodKey: partialPeriod.periodKey,
+      employees: sources.allEmployees,
+      rawEvents: sources.state?.rawEvents || [],
+      existingReviews: sources.state?.staffReviews || [],
+      calendarDays: sources.state?.calendarDays || [],
+      holidaySchedules: sources.state?.conditionalHolidays || [],
+      ...(sources.effSettings ? { settings: sources.effSettings } : {}),
+      dateRange: { startDate: partialPeriod.startDate, endDate: partialPeriod.endDate }
     });
-    if (Array.isArray(decReport?.summaries)) {
-      effectiveDecRows = decReport.summaries;
+    if (Array.isArray(partReport?.summaries)) {
+      rows = partReport.summaries;
     }
   }
+  sources.partialRowsByKey.set(cacheKey, rows);
+  return rows;
+}
 
-  let effectivePartialRows = partialRows;
-  if (partialPeriod && !effectivePartialRows.length) {
-    const canReuseDecDays = partialPeriod.month === 12
-      && effectiveDecRows.some(r => Array.isArray(r?.days) && r.days.length > 0);
-    if (!canReuseDecDays && ((state?.rawEvents?.length) || (state?.staffReviews?.length))) {
-      const partReport = processStaffAttendancePeriod({
-        periodKey: partialPeriod.periodKey,
-        employees: allEmployees,
-        rawEvents: state?.rawEvents || [],
-        existingReviews: state?.staffReviews || [],
-        calendarDays: state?.calendarDays || [],
-        holidaySchedules: state?.conditionalHolidays || [],
-        ...(effSettings ? { settings: effSettings } : {}),
-        dateRange: { startDate: partialPeriod.startDate, endDate: partialPeriod.endDate }
-      });
-      if (Array.isArray(partReport?.summaries)) {
-        effectivePartialRows = partReport.summaries;
-      }
-    }
-  }
-
+function buildPaEntriesFromSources(sources, cutoffDate = '', cutoffPlan = null, partialRows = []) {
+  const {
+    year,
+    allEmployees,
+    evaluatorMappings,
+    assistanceRecords,
+    effSettings,
+    paSettings,
+    recapsIndex,
+    decRowByNik,
+    paByNik,
+    state
+  } = sources;
+  const plan = cutoffPlan || resolvePaCutoffPlan(year, cutoffDate, effSettings);
   const warningsByNik = resolvePaWarningsIndex(assistanceRecords, year, cutoffDate);
 
-  const recapsIndex = indexMonthlyRecapsByNik(monthlyRecaps, year);
-  const decRowByNik = new Map();
-  for (const r of effectiveDecRows) {
-    const nk = compactNik(r?.employee_no || r?.norm_nik || '');
-    if (nk) decRowByNik.set(nk, r);
-  }
   const partialRowByNik = new Map();
-  for (const r of effectivePartialRows) {
+  for (const r of (Array.isArray(partialRows) ? partialRows : [])) {
     const nk = compactNik(r?.employee_no || r?.norm_nik || '');
     if (nk) partialRowByNik.set(nk, r);
-  }
-
-  const paByNik = new Map();
-  for (const rec of paRecords) {
-    const nk = compactNik(rec.norm_nik || rec.employee_no || '');
-    if (nk) paByNik.set(nk, rec);
   }
 
   const allEntries = new Array(allEmployees.length);
@@ -874,6 +838,7 @@ async function fetchCompiledPaDataset(ctx, year) {
       decemberSummaryRow: decSummaryRow,
       partialSummaryRow,
       cutoffDate,
+      cutoffPlan: plan,
       rawEvents: [],
       staffReviews: [],
       calendarDays: state?.calendarDays || [],
@@ -924,17 +889,105 @@ async function fetchCompiledPaDataset(ctx, year) {
     if (nikKey) entryByNik.set(nikKey, entry);
   }
 
-  const departments = [...deptSet].sort((a, b) => a.localeCompare(b, 'id'));
+  return {
+    allEntries,
+    entryByNik,
+    departments: [...deptSet].sort((a, b) => a.localeCompare(b, 'id'))
+  };
+}
+
+async function fetchCompiledPaDataset(ctx, year) {
+  let [, state, bundle, cutoffDatesMap] = await Promise.all([
+    ensureLiveEmployeesLoaded(ctx).catch(() => []),
+    loadOpsState(ctx, false, { domain: ctx.isDemoMode ? 'attendance' : 'settings' }),
+    loadPaWorkspaceBundle(ctx, { year }),
+    loadPaCutoffDates(ctx).catch(() => ({}))
+  ]);
+
+  const evaluatorMappings = bundle?.evaluatorMappings || { byDepartment: {}, byEmployeeNik: {} };
+  const monthlyRecaps = Array.isArray(bundle?.monthlyRecaps) ? bundle.monthlyRecaps : [];
+  const paRecords = Array.isArray(bundle?.paRecords) ? bundle.paRecords : [];
+  const decRows = Array.isArray(bundle?.decemberRows) ? bundle.decemberRows : [];
+  const assistanceRecords = Array.isArray(bundle?.assistanceRecords) ? bundle.assistanceRecords : [];
+  const effSettings = bundle?.opsSettings || state?.settings || null;
+  const paSettings = effSettings?.pa || null;
+  const yrKey = String(Number(year) || 2026);
+  const cutoffDate = String(cutoffDatesMap?.[yrKey] || resolvePaCutoffDate(paSettings, year) || '').trim().slice(0, 10);
+  const cleanCutoff = /^\d{4}-\d{2}-\d{2}$/.test(cutoffDate) ? cutoffDate : '';
+  const cutoffPlan = resolvePaCutoffPlan(year, cleanCutoff, effSettings);
+  const needsDecFull = !cleanCutoff || cutoffPlan.fullMonths.includes(12);
+
+  if (needsDecFull && !decRows.length && !state?.rawEvents?.length && !ctx.isDemoMode) {
+    state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true }).catch(() => state);
+    if (effSettings?.reholz?.enabled !== false && state) {
+      const decWin = getStaffPayrollPeriodWindow(`${year}-12`, effSettings);
+      await enrichOpsStateWithReholzLive(state, ctx, { startDate: decWin.startDate, endDate: decWin.endDate }).catch(() => null);
+    }
+  }
+
+  const allEmployees = getAllKnownEmployees(ctx)
+    .filter(e => e && isEmployeeActive(e) && !/ADMIN/i.test(String(e.employee_no || '')))
+    .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || ''), 'id'));
+
+  let effectiveDecRows = decRows;
+  if (needsDecFull && !effectiveDecRows.length && ((state?.rawEvents?.length) || (state?.staffReviews?.length))) {
+    const decReport = processStaffAttendancePeriod({
+      periodKey: `${year}-12`,
+      employees: allEmployees,
+      rawEvents: state?.rawEvents || [],
+      existingReviews: state?.staffReviews || [],
+      calendarDays: state?.calendarDays || [],
+      holidaySchedules: state?.conditionalHolidays || [],
+      ...(effSettings ? { settings: effSettings } : {})
+    });
+    if (Array.isArray(decReport?.summaries)) {
+      effectiveDecRows = decReport.summaries;
+    }
+  }
+
+  const recapsIndex = indexMonthlyRecapsByNik(monthlyRecaps, year);
+  const decRowByNik = new Map();
+  for (const r of effectiveDecRows) {
+    const nk = compactNik(r?.employee_no || r?.norm_nik || '');
+    if (nk) decRowByNik.set(nk, r);
+  }
+  const paByNik = new Map();
+  for (const rec of paRecords) {
+    const nk = compactNik(rec.norm_nik || rec.employee_no || '');
+    if (nk) paByNik.set(nk, rec);
+  }
+
+  const sources = {
+    year,
+    state,
+    allEmployees,
+    evaluatorMappings,
+    monthlyRecaps,
+    paRecords,
+    assistanceRecords,
+    effSettings,
+    paSettings,
+    effectiveDecRows,
+    recapsIndex,
+    decRowByNik,
+    paByNik,
+    partialRowsByKey: new Map()
+  };
+
+  const partialRows = await ensurePartialRowsForCutoff(ctx, sources, cutoffPlan);
+  const { allEntries, entryByNik, departments } = buildPaEntriesFromSources(sources, cleanCutoff, cutoffPlan, partialRows);
+
   return {
     year,
-    cutoffDate,
+    cutoffDate: cleanCutoff,
     dataRev: getOpsDataRevision(),
     isDemoMode: Boolean(ctx.isDemoMode),
     evaluatorMappings,
     paSettings,
     allEntries,
     entryByNik,
-    departments
+    departments,
+    sources
   };
 }
 
@@ -1207,9 +1260,9 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
                 `).join('')}
               </select>
             </label>
-            <div class="ops-field">
+            <div class="ops-field" data-no-dmy-wrap="true">
               <label for="paCutoffInput">Cutoff</label>
-              <div class="pa-cutoff-control">
+              <div class="pa-cutoff-control" data-no-dmy-wrap="true">
                 <input type="date" class="input" id="paCutoffInput" value="${esc(ctrl.cutoffDate || '')}" min="${currentYear}-01-01" max="${currentYear + 1}-01-31" aria-label="Cutoff">
                 <button type="button" class="btn btn-ghost btn-sm pa-cutoff-clear ${ctrl.cutoffDate ? '' : 'hidden'}" id="paCutoffClearBtn" title="Reset cutoff" aria-label="Reset cutoff">&times;</button>
               </div>
@@ -1277,32 +1330,41 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       void renderStaffPerformanceAppraisalView(host, ctx);
     });
 
-    let applyingCutoff = false;
+    let cutoffSeq = 0;
     const applyCutoffChange = async nextCutoffRaw => {
-      if (applyingCutoff) return;
       const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(String(nextCutoffRaw || '').trim().slice(0, 10))
         ? String(nextCutoffRaw || '').trim().slice(0, 10)
         : '';
       const activeCtrl = host.__paCtrl;
-      if (activeCtrl && cleanDate === String(activeCtrl.cutoffDate || '').trim()) {
-        return;
-      }
-      applyingCutoff = true;
-      const activeYear = Number(host.dataset.paYear || currentYear);
+      if (!activeCtrl?.sources) return;
+      if (cleanDate === String(activeCtrl.cutoffDate || '').trim()) return;
+      const mySeq = ++cutoffSeq;
+      const activeYear = Number(activeCtrl.year || host.dataset.paYear || currentYear);
       const cutoffInp = rootEl?.querySelector('#paCutoffInput');
       const clearBtn = rootEl?.querySelector('#paCutoffClearBtn');
-      if (cutoffInp) cutoffInp.disabled = true;
-      if (clearBtn) clearBtn.disabled = true;
+      if (cutoffInp && cutoffInp.value !== cleanDate) cutoffInp.value = cleanDate;
+      if (clearBtn) clearBtn.classList.toggle('hidden', !cleanDate);
+
       try {
-        await savePaCutoffDate(ctx, activeYear, cleanDate);
-        host.__paCtrl = null;
-        await renderStaffPerformanceAppraisalView(host, ctx);
+        const cutoffPlan = resolvePaCutoffPlan(activeYear, cleanDate, activeCtrl.sources.effSettings);
+        const partialRows = await ensurePartialRowsForCutoff(ctx, activeCtrl.sources, cutoffPlan);
+        if (mySeq !== cutoffSeq || host.__paCtrl !== activeCtrl) return;
+
+        const rebuilt = buildPaEntriesFromSources(activeCtrl.sources, cleanDate, cutoffPlan, partialRows);
+        activeCtrl.cutoffDate = cleanDate;
+        activeCtrl.allEntries = rebuilt.allEntries;
+        activeCtrl.entryByNik = rebuilt.entryByNik;
+        activeCtrl.departments = rebuilt.departments;
+        applyFiltersAndUpdateList();
+        renderVisibleSection();
+
+        void savePaCutoffDate(ctx, activeYear, cleanDate).catch(err => {
+          if (mySeq !== cutoffSeq) return;
+          showInlineBanner(host, `Gagal menyimpan cutoff PA: ${formatAppError(err)}`, 'error');
+        });
       } catch (err) {
-        showInlineBanner(host, `Gagal menyimpan cutoff PA: ${formatAppError(err)}`, 'error');
-        if (cutoffInp && cutoffInp.isConnected) cutoffInp.disabled = false;
-        if (clearBtn && clearBtn.isConnected) clearBtn.disabled = false;
-      } finally {
-        applyingCutoff = false;
+        if (mySeq !== cutoffSeq) return;
+        showInlineBanner(host, `Gagal menerapkan cutoff PA: ${formatAppError(err)}`, 'error');
       }
     };
 
